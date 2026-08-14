@@ -22,6 +22,7 @@ policy_server_host=${10:-"localhost"}
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 XPL_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 BENCH_ROOT="$(cd "${XPL_ROOT}/.." && pwd)"
+VENDOR_DIR="${SCRIPT_DIR}/_vendor"
 
 policy_name="$(basename "${SCRIPT_DIR}")"
 yaml_file="${XPL_ROOT}/policy/${policy_name}/deploy.yml"
@@ -51,10 +52,13 @@ cd "${BVL_ROOT}"
 
 # BENCH_ROOT makes the `XPolicyLab` (and, via XPL_ROOT auto-inserted at sys.path[0] by running the
 # script directly, `client_server`) packages importable without pip-installing XPolicyLab into the
-# batch_value_learning venv, which this adapter deliberately never does.
+# batch_value_learning venv, which this adapter deliberately never does. VENDOR_DIR fills the one
+# gap that venv currently has -- msgpack_numpy, vendored --no-deps at _vendor/ (see install.sh) so
+# it carries no numpy copy of its own to shadow the venv's. It goes LAST on PYTHONPATH: it exists
+# only to supply the one missing module, never to take precedence over a real venv package.
 exec env \
     PYTHONWARNINGS=ignore::UserWarning \
-    PYTHONPATH="${BENCH_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" \
+    PYTHONPATH="${BENCH_ROOT}${PYTHONPATH:+:${PYTHONPATH}}:${VENDOR_DIR}" \
     CUDA_VISIBLE_DEVICES="${policy_gpu_id}" \
     "${PYTHON_BIN}" "${XPL_ROOT}/setup_policy_server.py" \
         --config_path "${yaml_file}" \
