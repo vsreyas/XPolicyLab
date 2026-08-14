@@ -1,0 +1,46 @@
+policy_name: wan_mot_bon
+protocol: ws
+host: localhost
+port: null
+bench_name: null
+task_name: null
+ckpt_name: null
+env_cfg_type: null
+seed: null
+action_type: null
+gpu_id: null
+eval_batch: false
+
+# --- wan_mot_bon-specific keys (batch_value_learning MoT best-of-N policy) ---
+
+# Registered openpi training-config names (src/openpi/training/config.py). The flow-BC config is
+# always required; the value config name is a safe default even when unused (BC-only mode leaves
+# value_checkpoint_dir null, so it never loads).
+flow_train_config: wan_robodojo_mot_flow_bc
+value_train_config: wan_robodojo_mot_value
+
+# Checkpoint directories are null by default on purpose: there is no single "the" checkpoint for a
+# registered config name (many runs can share one), so Model.__init__ must be told explicitly which
+# run to load and raises a clear error if either is left unset while required.
+flow_checkpoint_dir: null
+value_checkpoint_dir: null
+
+# Best-of-N sampling. num_samples=1 with value_checkpoint_dir unset (the default) is BC-only mode:
+# BestOfNMotPolicy skips scoring/selection and returns the sole flow-BC candidate. Raising
+# bon_num_samples above 1 requires also setting value_train_config + value_checkpoint_dir.
+bon_num_samples: 1
+bon_selection: argmax
+bon_softmax_temperature: 1.0
+
+# One entry per precomputed Wan2.2 text-embedding store (openpi.video_prediction.text_embedding_lookup
+# .PromptTextEmbeddingLookup); later entries override earlier ones on prompt collision. Only the
+# 45/54-task store exists on this box today; append the eval-tasks store here once it is generated
+# instead of replacing this entry.
+text_embeddings_dirs:
+  - /home/sreyasv/data/RoboDojo/wan22_text_embeddings_seq64
+
+# How many steps of the model's action chunk get_action() returns per inference call (the replan
+# cadence). null returns the full action_horizon (40 for both registered configs above) — i.e. the
+# server replans only once per chunk. A shorter execute_horizon replans more often at the cost of
+# more inference calls; this default is a starting point, not a tuned value.
+execute_horizon: null
