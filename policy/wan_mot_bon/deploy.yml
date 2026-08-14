@@ -14,10 +14,11 @@ eval_batch: false
 # --- wan_mot_bon-specific keys (batch_value_learning MoT best-of-N policy) ---
 
 # Registered openpi training-config names (src/openpi/training/config.py). The flow-BC config is
-# always required; the value config name is a safe default even when unused (BC-only mode leaves
-# value_checkpoint_dir null, so it never loads).
+# always required. value_train_config defaults to null alongside value_checkpoint_dir: BOTH keys
+# must be set together (BC-only mode leaves both null; num_samples > 1 requires both) --
+# Model.__init__ raises a clear error if exactly one of the two is set.
 flow_train_config: wan_robodojo_mot_flow_bc
-value_train_config: wan_robodojo_mot_value
+value_train_config: null
 
 # Checkpoint directories are null by default on purpose: there is no single "the" checkpoint for a
 # registered config name (many runs can share one), so Model.__init__ must be told explicitly which
@@ -25,19 +26,21 @@ value_train_config: wan_robodojo_mot_value
 flow_checkpoint_dir: null
 value_checkpoint_dir: null
 
-# Best-of-N sampling. num_samples=1 with value_checkpoint_dir unset (the default) is BC-only mode:
+# Best-of-N sampling. num_samples=1 with both value keys unset (the default) is BC-only mode:
 # BestOfNMotPolicy skips scoring/selection and returns the sole flow-BC candidate. Raising
 # bon_num_samples above 1 requires also setting value_train_config + value_checkpoint_dir.
 bon_num_samples: 1
 bon_selection: argmax
 bon_softmax_temperature: 1.0
 
-# One entry per precomputed Wan2.2 text-embedding store (openpi.video_prediction.text_embedding_lookup
-# .PromptTextEmbeddingLookup); later entries override earlier ones on prompt collision. Only the
-# 45/54-task store exists on this box today; append the eval-tasks store here once it is generated
-# instead of replacing this entry.
+# Full REPLACEMENT list (not additive) for the flow config's own prompt-embedding lookup
+# directories, forwarded verbatim to BestOfNMotPolicy.from_checkpoints(text_embeddings_dirs=...).
+# The flow config's own registered store is NOT searched unless it is also listed here -- both
+# stores are listed below so training-store prompts keep resolving. Later entries override earlier
+# ones on prompt collision (openpi.video_prediction.text_embedding_lookup.PromptTextEmbeddingLookup).
 text_embeddings_dirs:
   - /home/sreyasv/data/RoboDojo/wan22_text_embeddings_seq64
+  - /home/sreyasv/data/RoboDojo/wan22_text_embeddings_seq64_eval_tasks
 
 # How many steps of the model's action chunk get_action() returns per inference call (the replan
 # cadence). null returns the full action_horizon (40 for both registered configs above) — i.e. the

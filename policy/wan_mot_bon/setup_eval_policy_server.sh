@@ -4,9 +4,11 @@ set -euo pipefail
 # JAX must not be allowed to probe the GCE metadata server for a TPU backend on this GPU box (it
 # hangs indefinitely) -- restrict to cuda/cpu. Isaac Sim shares this box's single GPU with the
 # policy server, so XLA is capped well under the whole device rather than the 0.9 used by
-# standalone JAX training runs.
+# standalone JAX training runs. 0.35 was sized for BC-only (one resident fp32 flow model);
+# num_samples > 1 keeps a SECOND resident fp32 model (the value expert) and likely needs more --
+# override via WAN_MOT_BON_XLA_MEM_FRACTION rather than editing this default (see README).
 export JAX_PLATFORMS=cuda,cpu
-export XLA_PYTHON_CLIENT_MEM_FRACTION=0.35
+export XLA_PYTHON_CLIENT_MEM_FRACTION="${WAN_MOT_BON_XLA_MEM_FRACTION:-0.35}"
 
 bench_name=${1}
 task_name=${2}

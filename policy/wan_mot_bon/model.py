@@ -1,17 +1,22 @@
 """XPolicyLab adapter for batch_value_learning's best-of-N MoT policy.
 
-Composes three already-built batch_value_learning components (all imported, never reimplemented
+Composes two already-built batch_value_learning components (both imported, never reimplemented
 here — see each module for its own contract):
 
   - `openpi.policies.robodojo_eval_codec.RoboDojoEvalCodec` converts between XPolicyLab's live
     per-step observation dict and the MoT model's `observation_video`/`state`/`prompt` inputs, and
     inverts a predicted action chunk back into the live per-arm action dicts.
-  - `openpi.video_prediction.text_embedding_lookup.PromptTextEmbeddingLookup` attaches a
-    precomputed Wan2.2 text embedding for the codec's `prompt` string.
   - `openpi.policies.best_of_n_mot_policy.BestOfNMotPolicy` runs the flow-BC action expert (and,
     optionally, a value expert for best-of-N scoring) and returns the selected action chunk.
 
-This module only wires those three together; it holds no modeling logic of its own.
+There is no adapter-side prompt-embedding lookup: the flow config's own input transforms already
+run a `PromptTextEmbeddingLookup` over `deploy.yml`'s `text_embeddings_dirs` (threaded through via
+`BestOfNMotPolicy.from_checkpoints(text_embeddings_dirs=...)`, which replaces — not merges with —
+the flow config's registered store), and unconditionally overwrite `data["text_embeddings"]`
+inside `infer()`. A second, adapter-side lookup here would just be clobbered; see
+`best_of_n_mot_policy`'s module docstring for `_with_text_embeddings_dirs`.
+
+This module only wires those two together; it holds no modeling logic of its own.
 """
 
 from typing import Any
@@ -21,7 +26,6 @@ from XPolicyLab.model_template import ModelTemplate
 
 from openpi.policies import best_of_n_mot_policy as _bon
 from openpi.policies import robodojo_eval_codec as _codec
-from openpi.video_prediction import text_embedding_lookup as _text_embedding_lookup
 
 # The live protocol's per-arm gripper field is `{prefix}ee_joint_state` (confirmed against
 # env/observation_manager/obs_manager.py's `robot_manager.process_name(robot.gripper_name)` output
@@ -54,6 +58,12 @@ class Model(ModelTemplate):
 
         value_train_config = model_cfg.get("value_train_config")
         value_checkpoint_dir = model_cfg.get("value_checkpoint_dir")
+        if bool(value_train_config) != bool(value_checkpoint_dir):
+            raise ValueError(
+                "wan_mot_bon requires 'value_train_config' and 'value_checkpoint_dir' to be set "
+                "together in deploy.yml (both or neither; leave both null for BC-only mode). Got "
+                f"value_train_config={value_train_config!r}, value_checkpoint_dir={value_checkpoint_dir!r}."
+            )
 
         bon_num_samples = int(model_cfg.get("bon_num_samples", 1))
         bon_selection = model_cfg.get("bon_selection", "argmax")
@@ -76,18 +86,21 @@ class Model(ModelTemplate):
         seed = model_cfg.get("seed")
 
         self._codec = _codec.RoboDojoEvalCodec(_codec.RoboDojoEvalCodecConfig(gripper_key=_GRIPPER_KEY))
-        self._embedding_lookup = _text_embedding_lookup.PromptTextEmbeddingLookup(
-            embeddings_dir=tuple(text_embeddings_dirs)
-        )
         self._policy = _bon.BestOfNMotPolicy.from_checkpoints(
             flow_train_config,
             flow_checkpoint_dir,
-            value_config_name=value_train_config,
-            value_checkpoint_dir=value_checkpoint_dir,
+            # Pass the value pair only when a checkpoint dir is actually set: the coherence check
+            # above already guarantees value_checkpoint_dir set <=> value_train_config set, so this
+            # is equivalent to passing both unconditionally, but it stays correct even if that
+            # invariant is ever loosened above (from_checkpoints itself still fail-fasts on a
+            # name-without-dir or dir-without-name split).
+            value_config_name=value_train_config if value_checkpoint_dir else None,
+            value_checkpoint_dir=value_checkpoint_dir if value_checkpoint_dir else None,
             num_samples=bon_num_samples,
             selection=bon_selection,
             softmax_temperature=bon_softmax_temperature,
             seed=int(seed) if seed is not None else 0,
+            text_embeddings_dirs=tuple(text_embeddings_dirs),
         )
 
         self._latest_obs: dict[str, Any] | None = None
@@ -104,7 +117,9 @@ class Model(ModelTemplate):
             raise RuntimeError("get_action() called before update_obs(); no observation to act on")
 
         encoded = self._codec.encode_observation(self._latest_obs)
-        encoded = self._embedding_lookup(encoded)  # raises KeyError on an unknown prompt
+        # No adapter-side embedding lookup: BestOfNMotPolicy.infer()'s own input transform runs a
+        # PromptTextEmbeddingLookup over deploy.yml's text_embeddings_dirs (threaded through at
+        # construction) and raises KeyError itself on an unknown prompt.
         result = self._policy.infer(encoded)
         decoded_steps = self._codec.decode_action_chunk(result["actions"])
 
