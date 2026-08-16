@@ -19,6 +19,8 @@ inside `infer()`. A second, adapter-side lookup here would just be clobbered; se
 This module only wires those two together; it holds no modeling logic of its own.
 """
 
+import json
+import uuid
 from typing import Any
 
 import numpy as np
@@ -33,6 +35,79 @@ from openpi.policies import robodojo_eval_codec as _codec
 # src/eval_client/eval_env.py, both in the RoboDojo repo) — not `RoboDojoEvalCodecConfig`'s own
 # `gripper_key` default of `"gripper_state"`, which its module docstring flags as an open question.
 _GRIPPER_KEY = "ee_joint_state"
+
+
+def _format_q_value_summary(
+    *,
+    episode_index: int,
+    episode_call_index: int,
+    selected_index: int,
+    q_values: np.ndarray,
+    env_idx: int | None = None,
+) -> str:
+    """One compact stdout line per best-of-N inference call.
+
+    `env_idx` is only set under batched eval (see `Model.get_action_batch`); the single-env path
+    (`Model.get_action`) always passes `env_idx=None`, which omits the field entirely and keeps
+    this line byte-identical to before batched eval existed.
+    """
+    env_field = "" if env_idx is None else f"env={env_idx} "
+    return (
+        f"[wan_mot_bon] {env_field}episode={episode_index} call={episode_call_index} selected={selected_index} "
+        f"q={float(q_values[selected_index]):.4f} min={float(np.min(q_values)):.4f} "
+        f"mean={float(np.mean(q_values)):.4f} max={float(np.max(q_values)):.4f}"
+    )
+
+
+def _format_q_value_log_entry(
+    *,
+    episode_index: int,
+    episode_call_index: int,
+    global_call_index: int,
+    process_run_id: str,
+    q_values: np.ndarray,
+    selected_index: int,
+    selection: str,
+    softmax_temperature: float,
+    num_samples: int,
+    prompt: str,
+    env_idx: int | None = None,
+) -> str:
+    """Serialize one best-of-N inference call to a single JSONL line for `bon_q_log_path`.
+
+    `q_values` arrives as a numpy float32 array, which `json.dumps` cannot serialize directly;
+    its elements are cast to plain Python floats first.
+
+    Under batched eval, `episode_index` counts `Model.reset()` calls, and the harness calls
+    `reset()` twice per eval round (once via `EvalEnv.reset`, once via the driver's own
+    `model_client.call(func_name="reset")` at the top of `deploy.py`'s `eval_one_episode_batch`) --
+    so several environments running concurrently in one round share the same `episode_index`, and
+    it does not by itself identify an episode. An episode is properly identified by the pair
+    (reset-round, `env_idx`); within one batched `get_action_batch` call every environment's log
+    line additionally shares one `global_call_index`/`episode_call_index` pair (both counters
+    advance once per call, not once per environment -- see `Model.get_action_batch`). Neither
+    counter is unique across server restarts: both reset to 0 at the top of a fresh
+    `Model.__init__`, so entries from more than one process lifetime appended to the same
+    `bon_q_log_path` would otherwise collide on `(global_call_index, env_idx)`. `process_run_id` (a
+    UUID generated once in `Model.__init__`, shared by every entry that process writes) makes
+    `(process_run_id, global_call_index, env_idx)` the entry's true unique key. `env_idx` is only
+    added to the payload when not None; single-env JSONL lines omit that key.
+    """
+    entry = {
+        "episode_index": episode_index,
+        "episode_call_index": episode_call_index,
+        "global_call_index": global_call_index,
+        "process_run_id": process_run_id,
+        "q_values": [float(value) for value in q_values],
+        "selected_index": int(selected_index),
+        "selection": selection,
+        "softmax_temperature": softmax_temperature,
+        "num_samples": num_samples,
+        "prompt": prompt,
+    }
+    if env_idx is not None:
+        entry["env_idx"] = env_idx
+    return json.dumps(entry)
 
 
 class Model(ModelTemplate):
@@ -68,6 +143,25 @@ class Model(ModelTemplate):
         bon_num_samples = int(model_cfg.get("bon_num_samples", 1))
         bon_selection = model_cfg.get("bon_selection", "argmax")
         bon_softmax_temperature = float(model_cfg.get("bon_softmax_temperature", 1.0))
+        self._bon_num_samples = bon_num_samples
+        self._bon_selection = bon_selection
+        self._bon_softmax_temperature = bon_softmax_temperature
+        self._q_log_path = model_cfg.get("bon_q_log_path")
+        if self._q_log_path is not None:
+            # bon_q_log_path is appended to throughout eval (see _infer_action_steps), so an
+            # unwritable or missing-parent path must fail here at server startup: raised from the
+            # first inference call instead, it would surface inside the harness's generic
+            # adapter-exception handler, which advances the seed manager and continues -- letting a
+            # whole benchmark "complete" having logged nothing.
+            try:
+                with open(self._q_log_path, "a"):
+                    pass
+            except OSError as exc:
+                raise ValueError(
+                    f"wan_mot_bon could not open bon_q_log_path={self._q_log_path!r} for appending "
+                    f"(this path is appended to throughout eval, once per best-of-N inference call): {exc}"
+                ) from exc
+        self._process_run_id = uuid.uuid4().hex
 
         text_embeddings_dirs = model_cfg.get("text_embeddings_dirs")
         if not text_embeddings_dirs:
@@ -85,6 +179,22 @@ class Model(ModelTemplate):
 
         seed = model_cfg.get("seed")
 
+        # IDM (dataset_t0) video-generation stage knobs, independent of the action-stage sampling
+        # above. Only forwarded when set: an empty video_sample_kwargs is equivalent to None for
+        # BestOfNMotPolicy.from_checkpoints (its own guard raises on a non-empty dict when neither
+        # flow_train_config nor value_train_config declares expert_video_conditioning="dataset_t0"),
+        # so a BC-only deploy.yml with both knobs left null never has to know this key exists.
+        idm_video_num_steps = model_cfg.get("idm_video_num_steps")
+        idm_video_cfg_scale = model_cfg.get("idm_video_cfg_scale")
+        video_sample_kwargs: dict[str, Any] = {}
+        if idm_video_num_steps is not None:
+            idm_video_num_steps = int(idm_video_num_steps)
+            if idm_video_num_steps <= 0:
+                raise ValueError(f"idm_video_num_steps must be a positive integer or null, got {idm_video_num_steps}")
+            video_sample_kwargs["num_inference_steps_override"] = idm_video_num_steps
+        if idm_video_cfg_scale is not None:
+            video_sample_kwargs["classifier_free_guidance_scale"] = float(idm_video_cfg_scale)
+
         self._codec = _codec.RoboDojoEvalCodec(_codec.RoboDojoEvalCodecConfig(gripper_key=_GRIPPER_KEY))
         self._policy = _bon.BestOfNMotPolicy.from_checkpoints(
             flow_train_config,
@@ -101,9 +211,23 @@ class Model(ModelTemplate):
             softmax_temperature=bon_softmax_temperature,
             seed=int(seed) if seed is not None else 0,
             text_embeddings_dirs=tuple(text_embeddings_dirs),
+            video_sample_kwargs=video_sample_kwargs or None,
         )
 
         self._latest_obs: dict[str, Any] | None = None
+        # Batched-eval state (see update_obs_batch/get_action_batch): one codec and one stored
+        # observation per environment, plus the ordered env-index list the last update_obs_batch
+        # call was keyed on. All three are None until the first update_obs_batch call of a round
+        # (the environment count/index set is not known until then) and are cleared again by
+        # reset() so the next round rebuilds a fresh codec per environment.
+        self._batch_codecs: dict[int, _codec.RoboDojoEvalCodec] | None = None
+        self._batch_observations: dict[int, dict[str, Any]] | None = None
+        self._batch_env_idx_list: list[int] | None = None
+        # -1 so the first reset() (RPC-called at the top of every eval episode, before any
+        # get_action()) brings this to episode 0 rather than 1.
+        self._episode_index = -1
+        self._episode_call_index = 0
+        self._global_call_index = 0
         print(
             f"[Model] wan_mot_bon initialized: flow={flow_train_config!r}, value={value_train_config!r}, "
             f"num_samples={bon_num_samples}, execute_horizon={self._execute_horizon!r}"
@@ -115,13 +239,63 @@ class Model(ModelTemplate):
     def get_action(self) -> list[dict[str, Any]]:
         if self._latest_obs is None:
             raise RuntimeError("get_action() called before update_obs(); no observation to act on")
+        action_steps = self._infer_action_steps(self._codec, self._latest_obs, env_idx=None)
+        self._episode_call_index += 1
+        self._global_call_index += 1
+        return action_steps
 
-        encoded = self._codec.encode_observation(self._latest_obs)
+    def _infer_action_steps(
+        self, codec: _codec.RoboDojoEvalCodec, obs: dict[str, Any], *, env_idx: int | None
+    ) -> list[dict[str, Any]]:
+        """Run one inference call for a single environment's codec and observation.
+
+        Shared by the single-env `get_action` (one call, `env_idx=None`) and the per-env loop
+        inside `get_action_batch` (one call per environment, `env_idx` set). Reads
+        `self._global_call_index`/`self._episode_call_index` for the q-log but does not increment
+        either: both counters must advance exactly once per `get_action`/`get_action_batch` call,
+        not once per environment inside a batched call, so the increment is owned by the two
+        public methods that call this one (see `get_action_batch`'s docstring).
+        """
+        encoded = codec.encode_observation(obs)
         # No adapter-side embedding lookup: BestOfNMotPolicy.infer()'s own input transform runs a
         # PromptTextEmbeddingLookup over deploy.yml's text_embeddings_dirs (threaded through at
         # construction) and raises KeyError itself on an unknown prompt.
         result = self._policy.infer(encoded)
-        decoded_steps = self._codec.decode_action_chunk(result["actions"])
+        # q_values is None in BC-only mode (BestOfNMotPolicy.infer(): no value model loaded, so
+        # there is no scoring/selection to log); best-of-N mode always returns an array here.
+        q_values = result.get("q_values")
+        if q_values is not None:
+            selected_index = result["selected_index"]
+            print(
+                _format_q_value_summary(
+                    episode_index=self._episode_index,
+                    episode_call_index=self._episode_call_index,
+                    selected_index=selected_index,
+                    q_values=q_values,
+                    env_idx=env_idx,
+                )
+            )
+            if self._q_log_path is not None:
+                entry = _format_q_value_log_entry(
+                    episode_index=self._episode_index,
+                    episode_call_index=self._episode_call_index,
+                    global_call_index=self._global_call_index,
+                    process_run_id=self._process_run_id,
+                    q_values=q_values,
+                    selected_index=selected_index,
+                    selection=self._bon_selection,
+                    softmax_temperature=self._bon_softmax_temperature,
+                    num_samples=self._bon_num_samples,
+                    prompt=encoded["prompt"],
+                    env_idx=env_idx,
+                )
+                # Open/append/flush per line (rather than holding one handle for the server's
+                # lifetime) so a crashed eval still leaves every prior call's entry on disk.
+                with open(self._q_log_path, "a") as log_file:
+                    log_file.write(entry + "\n")
+                    log_file.flush()
+
+        decoded_steps = codec.decode_action_chunk(result["actions"])
 
         horizon = len(decoded_steps) if self._execute_horizon is None else self._execute_horizon
         if horizon > len(decoded_steps):
@@ -130,10 +304,129 @@ class Model(ModelTemplate):
             )
         return [self._wrap_action_step(step) for step in decoded_steps[:horizon]]
 
+    def update_obs_batch(self, obs_list: list[dict[str, Any]]) -> None:
+        """Store one observation per environment for the next `get_action_batch` call.
+
+        Every element of `obs_list` must carry its own `"env_idx"` (the harness always attaches
+        one -- see `src/eval_client/eval_env.py`'s `get_obs_batch`); a missing key raises
+        `KeyError` naming the offending position rather than defaulting to the list position (a
+        fallback would silently mis-key per-env codec/observation state on a reordered or
+        sparse batch).
+
+        The first call after `reset()` builds one fresh `RoboDojoEvalCodec` per environment index
+        (constructed identically to the single-env `self._codec`). Every later call within the
+        same round must use an env-index set that is a subset of the previous call's -- a batched
+        round's running-env set only ever shrinks (see `deploy.py`'s `eval_one_episode_batch`), so
+        a new or reappearing index would mean either a bug in the driver or an environment that
+        finished and restarted mid-episode; either way, silently building it a fresh codec would
+        restart quaternion sign-canonicalization for that environment without anyone noticing.
+        """
+        if not obs_list:
+            raise ValueError("update_obs_batch() requires a non-empty obs_list")
+
+        env_idx_list: list[int] = []
+        for position, obs in enumerate(obs_list):
+            if "env_idx" not in obs:
+                raise KeyError(f"obs_list[{position}] is missing 'env_idx'; available keys: {sorted(obs)}")
+            env_idx_list.append(int(obs["env_idx"]))
+        if len(set(env_idx_list)) != len(env_idx_list):
+            raise ValueError(f"update_obs_batch() received duplicate env indices: {env_idx_list}")
+
+        previous_env_idx_list = self._batch_env_idx_list
+        if previous_env_idx_list is None:
+            self._batch_codecs = {
+                env_idx: _codec.RoboDojoEvalCodec(_codec.RoboDojoEvalCodecConfig(gripper_key=_GRIPPER_KEY))
+                for env_idx in env_idx_list
+            }
+        else:
+            previous_env_idx_set = set(previous_env_idx_list)
+            new_or_reappearing = [env_idx for env_idx in env_idx_list if env_idx not in previous_env_idx_set]
+            if new_or_reappearing:
+                raise ValueError(
+                    f"update_obs_batch() received env indices {new_or_reappearing} absent from the "
+                    f"previous call's env set {sorted(previous_env_idx_set)}; a batched round's env "
+                    "set may only shrink within a round (see this method's docstring)."
+                )
+
+        self._batch_env_idx_list = env_idx_list
+        self._batch_observations = dict(zip(env_idx_list, obs_list, strict=True))
+
+    def get_action_batch(self, env_idx_list) -> list[list[dict[str, Any]]]:
+        """Run one inference call per environment in `env_idx_list`, in order.
+
+        `env_idx_list` is the server's sole positional argument for this RPC (`deploy.py` calls
+        `model_client.call(func_name="get_action_batch", obs=env_idx_list)`, and
+        `model_server.py`'s generic dispatch invokes `method(obs)` positionally). It must equal
+        the env-index list from the last `update_obs_batch` call, as an ORDERED sequence -- no
+        padding, skipping, or reordering -- since the driver indexes every environment's returned
+        chunk by that same order (`eval_one_episode_batch`'s `env_actions[action_idx]`).
+
+        `self._episode_call_index` and `self._global_call_index` each advance exactly ONCE per
+        call to this method, not once per environment: from the driver's perspective a batched
+        call is a single inference round-trip, so every environment's q-log line for this call
+        shares one `global_call_index`/`episode_call_index` pair and is disambiguated from its
+        batch-mates by `env_idx` alone (see `_format_q_value_log_entry`'s docstring).
+        """
+        if self._batch_codecs is None or self._batch_observations is None or self._batch_env_idx_list is None:
+            raise RuntimeError(
+                "get_action_batch() called before update_obs_batch() (since the last reset()); "
+                "no observations to act on"
+            )
+
+        coerced_env_idx_list = [int(env_idx) for env_idx in env_idx_list]
+        if coerced_env_idx_list != self._batch_env_idx_list:
+            raise ValueError(
+                f"get_action_batch(env_idx_list={coerced_env_idx_list}) does not match the ordered "
+                f"env indices from the last update_obs_batch() call ({self._batch_env_idx_list}); "
+                "no padding, skipping, or reordering is supported."
+            )
+
+        batch_codecs = self._batch_codecs
+        batch_observations = self._batch_observations
+        per_env_action_steps = [
+            self._infer_action_steps(
+                batch_codecs[env_idx],
+                batch_observations[env_idx],
+                env_idx=env_idx,
+            )
+            for env_idx in coerced_env_idx_list
+        ]
+
+        chunk_lengths = {len(action_steps) for action_steps in per_env_action_steps}
+        if len(chunk_lengths) > 1:
+            raise ValueError(
+                f"get_action_batch produced mismatched per-env chunk lengths "
+                f"{[len(action_steps) for action_steps in per_env_action_steps]} for "
+                f"env_idx_list={coerced_env_idx_list}; the driver indexes every environment's "
+                "chunk in lockstep (deploy.py's eval_one_episode_batch), so every environment "
+                "must return the same chunk length."
+            )
+
+        self._episode_call_index += 1
+        self._global_call_index += 1
+        return per_env_action_steps
+
     def reset(self) -> None:
+        """Reset per-episode state at the start of every eval round.
+
+        Within one batched round, every environment's inference draws from this single
+        `BestOfNMotPolicy` instance and therefore one shared rng stream (`self._policy._rng`) --
+        deliberately not one stream per environment. `BestOfNMotPolicy.reset()` restores that
+        stream to its construction-time seed, and `infer()` splits a fresh sub-key off it on
+        every call (flow noise, value-scoring rng, and best-of-N selection rng); consecutive
+        calls always draw independent candidates whether they are successive calls for the same
+        environment or calls for different environments within the same round, so sharing one
+        stream costs nothing statistically and avoids tracking `bon_num_samples`-worth of
+        per-environment rng state.
+        """
         self._codec.reset()
         self._policy.reset()
         self._latest_obs = None
+        self._batch_codecs = None
+        self._batch_observations = None
+        self._batch_env_idx_list = None
+        self._episode_index += 1
+        self._episode_call_index = 0
 
     def _wrap_action_step(self, step: dict[str, Any]) -> dict[str, Any]:
         """Match the live protocol's array-valued action fields.

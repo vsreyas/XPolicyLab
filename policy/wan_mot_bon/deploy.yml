@@ -9,22 +9,42 @@ env_cfg_type: null
 seed: null
 action_type: null
 gpu_id: null
-eval_batch: false
+# Batched multi-environment eval: Model implements update_obs_batch/get_action_batch (one
+# RoboDojoEvalCodec per environment, keyed by the harness's own "env_idx"). The number of parallel
+# environments itself is not a deploy.yml key -- it comes from the harness's --num_envs CLI arg /
+# env_cfg/sim/sim_config.yml's scene.num_envs, auto-capped for `*_random` tasks by
+# sim.scene.clutter_env_limit (utils/pipeline_utils.py's resolve_random_task_num_envs, default 5).
+eval_batch: true
 
 # --- wan_mot_bon-specific keys (batch_value_learning MoT best-of-N policy) ---
 
 # Registered openpi training-config names (src/openpi/training/config.py). The flow-BC config is
 # always required. value_train_config defaults to null alongside value_checkpoint_dir: BOTH keys
 # must be set together (BC-only mode leaves both null; num_samples > 1 requires both) --
-# Model.__init__ raises a clear error if exactly one of the two is set.
+# Model.__init__ raises a clear error if exactly one of the two is set. IDM (video-conditioned)
+# serving points these at the lineage-correct `_rdvid` twins instead --
+# `wan_robodojo_mot_flow_idm_rdvid_local` / `wan_robodojo_mot_value_dataset_t0_rdvid_local` off-GCE,
+# or their `_rdvid_usc1`/`_rdvid_usc2`/`_rdvid_use1`/`_rdvid_euw4` TPU-region siblings -- never the
+# staged `wan_robodojo_mot_flow_idm`/`wan_robodojo_mot_value_dataset_t0` names, which are a different
+# (raw-Wan, `vae_encoding_scheme="joint"`) lineage than a `_rdvid`-warm-started checkpoint trained
+# under (see config.py's `_make_wan_robodojo_mot_configs` docstring).
 flow_train_config: wan_robodojo_mot_flow_bc
 value_train_config: null
 
 # Checkpoint directories are null by default on purpose: there is no single "the" checkpoint for a
 # registered config name (many runs can share one), so Model.__init__ must be told explicitly which
 # run to load and raises a clear error if either is left unset while required.
-flow_checkpoint_dir: null
+flow_checkpoint_dir: /home/sreyasv/data/RoboDojo/checkpoints/wan_robodojo_mot_flow_bc_rdvid_usc1/rdvid_flow_bc_v2/42/36000
 value_checkpoint_dir: null
+
+# Video-generation stage knobs, consumed only when flow_train_config or value_train_config declares
+# expert_video_conditioning="dataset_t0" (the IDM configs above) -- forwarded to
+# BestOfNMotPolicy.from_checkpoints(video_sample_kwargs=...), independent of any action-stage
+# sampling knobs. null (the default for both) uses generate_future_latents' own model defaults
+# (validation_num_steps / config CFG). Setting either while neither side is dataset_t0 raises at
+# Model.__init__ (BestOfNMotPolicy's own video_sample_kwargs guard).
+idm_video_num_steps: null
+idm_video_cfg_scale: null
 
 # Best-of-N sampling. num_samples=1 with both value keys unset (the default) is BC-only mode:
 # BestOfNMotPolicy skips scoring/selection and returns the sole flow-BC candidate. Raising
@@ -32,6 +52,15 @@ value_checkpoint_dir: null
 bon_num_samples: 1
 bon_selection: argmax
 bon_softmax_temperature: 1.0
+
+# Per-inference q-value logging. null (the default) logs a compact summary line to stdout only, on
+# every best-of-N inference call (BC-only calls, where q_values is None, log nothing). A filesystem
+# path additionally appends one JSON line per call there with the full picture (see model.py's
+# _format_q_value_log_entry). The q-values are the value expert's raw RegressionHeadConfig output --
+# an estimate of mc_return in the training dataset's reward scale/bias/discount (robodojo_lerobot_
+# dataset.py's _assemble_frame), passed straight through with no unnormalization or other transform
+# in BestOfNMotPolicy.infer() (best_of_n_mot_policy.py:355-380).
+bon_q_log_path: null
 
 # Full REPLACEMENT list (not additive) for the flow config's own prompt-embedding lookup
 # directories, forwarded verbatim to BestOfNMotPolicy.from_checkpoints(text_embeddings_dirs=...).

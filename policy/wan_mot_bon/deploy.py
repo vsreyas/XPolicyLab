@@ -13,8 +13,13 @@ def eval_one_episode(TASK_ENV, model_client):
             if TASK_ENV.is_episode_end() or action_idx + 1 == len(actions):
                 break
 
-            obs = TASK_ENV.get_obs()
-            model_client.call(func_name="update_obs", obs=obs)
+            # get_obs() still runs every step -- it drives video streaming and end-frame capture
+            # inside the harness (eval_env.py's get_obs_batch) regardless of who consumes the
+            # observation -- but the model only ever reads the single most recent update_obs()
+            # call, which this loop's next top-of-while fetch will overwrite before get_action()
+            # runs again. Shipping every intermediate frame over the wire is therefore pure
+            # overhead: fetch it for the side effect, but don't send it.
+            TASK_ENV.get_obs()
 
 def eval_one_episode_batch(TASK_ENV, model_client):
 
@@ -39,4 +44,10 @@ def eval_one_episode_batch(TASK_ENV, model_client):
 
             actions = [actions[i] for i in active_batch_idx] # Get the active action list
             env_idx_list = [env_idx_list[i] for i in active_batch_idx] # Get the active environment index list
-            model_client.call(func_name="update_obs_batch", obs=TASK_ENV.get_obs_batch(env_idx_list)) # Update the observation
+            # get_obs_batch() still runs every step for the same reason as the single-env loop
+            # above (video streaming / end-frame capture), but the model only ever reads the
+            # observations from the single most recent update_obs_batch() call, which the next
+            # top-of-while fetch overwrites before get_action_batch() runs again. Shipping E envs
+            # x 3 cameras over the wire every intermediate step -- the largest linear-in-E cost in
+            # this loop -- is therefore pure overhead: fetch for the side effect, don't send it.
+            TASK_ENV.get_obs_batch(env_idx_list)
