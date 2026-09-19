@@ -20,14 +20,13 @@ This module only wires those two together; it holds no modeling logic of its own
 """
 
 import json
-import uuid
 from typing import Any
+import uuid
 
 import numpy as np
-from XPolicyLab.model_template import ModelTemplate
+from openpi.policies import best_of_n_mot_policy as _bon, robodojo_eval_codec as _codec
 
-from openpi.policies import best_of_n_mot_policy as _bon
-from openpi.policies import robodojo_eval_codec as _codec
+from XPolicyLab.model_template import ModelTemplate
 
 # The live protocol's per-arm gripper field is `{prefix}ee_joint_state` (confirmed against
 # env/observation_manager/obs_manager.py's `robot_manager.process_name(robot.gripper_name)` output
@@ -114,6 +113,9 @@ class Model(ModelTemplate):
     def __init__(self, model_cfg: dict[str, Any]):
         self.model_cfg = model_cfg
 
+        self._diagnostics_enabled = bool(model_cfg.get("diagnostics_enabled", False))
+        self._diagnostics_decode_future = bool(model_cfg.get("diagnostics_decode_future", True))
+
         action_type = model_cfg.get("action_type")
         if action_type is not None and action_type != "ee":
             raise ValueError(
@@ -186,6 +188,16 @@ class Model(ModelTemplate):
         # so a BC-only deploy.yml with both knobs left null never has to know this key exists.
         idm_video_num_steps = model_cfg.get("idm_video_num_steps")
         idm_video_cfg_scale = model_cfg.get("idm_video_cfg_scale")
+        action_num_steps = model_cfg.get("action_num_steps")
+        action_cfg_scale = model_cfg.get("action_cfg_scale")
+        sample_kwargs: dict[str, Any] = {}
+        if action_num_steps is not None:
+            action_num_steps = int(action_num_steps)
+            if action_num_steps <= 0:
+                raise ValueError(f"action_num_steps must be a positive integer or null, got {action_num_steps}")
+            sample_kwargs["num_inference_steps_override"] = action_num_steps
+        if action_cfg_scale is not None:
+            sample_kwargs["classifier_free_guidance_scale"] = float(action_cfg_scale)
         video_sample_kwargs: dict[str, Any] = {}
         if idm_video_num_steps is not None:
             idm_video_num_steps = int(idm_video_num_steps)
@@ -210,8 +222,10 @@ class Model(ModelTemplate):
             selection=bon_selection,
             softmax_temperature=bon_softmax_temperature,
             seed=int(seed) if seed is not None else 0,
+            sample_kwargs=sample_kwargs or None,
             text_embeddings_dirs=tuple(text_embeddings_dirs),
             video_sample_kwargs=video_sample_kwargs or None,
+            enable_diagnostic_future_generation=self._diagnostics_enabled,
         )
 
         self._latest_obs: dict[str, Any] | None = None
@@ -223,6 +237,7 @@ class Model(ModelTemplate):
         self._batch_codecs: dict[int, _codec.RoboDojoEvalCodec] | None = None
         self._batch_observations: dict[int, dict[str, Any]] | None = None
         self._batch_env_idx_list: list[int] | None = None
+        self._latest_diagnostics_by_env: dict[int | None, dict[str, Any]] = {}
         # -1 so the first reset() (RPC-called at the top of every eval episode, before any
         # get_action()) brings this to episode 0 rather than 1.
         self._episode_index = -1
@@ -260,7 +275,19 @@ class Model(ModelTemplate):
         # No adapter-side embedding lookup: BestOfNMotPolicy.infer()'s own input transform runs a
         # PromptTextEmbeddingLookup over deploy.yml's text_embeddings_dirs (threaded through at
         # construction) and raises KeyError itself on an unknown prompt.
-        result = self._policy.infer(encoded)
+        if self._diagnostics_enabled:
+            diagnostics = self._policy.infer_with_diagnostics(
+                encoded,
+                decode_future=self._diagnostics_decode_future,
+            )
+            result = {
+                "actions": np.asarray(diagnostics.selected_actions),
+                "q_values": None if diagnostics.q_values is None else np.asarray(diagnostics.q_values),
+                "selected_index": diagnostics.selected_index,
+            }
+            self._latest_diagnostics_by_env[env_idx] = self._serialize_diagnostics(encoded, diagnostics)
+        else:
+            result = self._policy.infer(encoded)
         # q_values is None in BC-only mode (BestOfNMotPolicy.infer(): no value model loaded, so
         # there is no scoring/selection to log); best-of-N mode always returns an array here.
         q_values = result.get("q_values")
@@ -303,6 +330,68 @@ class Model(ModelTemplate):
                 f"execute_horizon={horizon} exceeds the model's action_horizon={len(decoded_steps)}"
             )
         return [self._wrap_action_step(step) for step in decoded_steps[:horizon]]
+
+    def _serialize_diagnostics(self, encoded: dict[str, Any], diagnostics: Any) -> dict[str, Any]:
+        """Build a msgpack-compatible payload for the simulator-side live-timeline join."""
+        return {
+            "prompt": encoded["prompt"],
+            "canonical_observation_video": np.asarray(encoded["observation_video"], dtype=np.float32),
+            "canonical_state": np.asarray(encoded["state"], dtype=np.float32),
+            "selected_actions": np.asarray(diagnostics.selected_actions, dtype=np.float32),
+            "candidate_actions": np.asarray(diagnostics.candidate_actions, dtype=np.float32),
+            "model_candidate_actions": np.asarray(diagnostics.model_candidate_actions, dtype=np.float32),
+            "selected_index": int(diagnostics.selected_index),
+            "q_values": None if diagnostics.q_values is None else np.asarray(diagnostics.q_values, dtype=np.float32),
+            # msgpack-numpy has no bfloat16 encoding. The selected latent is retained losslessly
+            # enough for diagnostics by promoting it to float32 before crossing the process boundary.
+            "future_video_latents": (
+                None
+                if diagnostics.future_video_latents is None
+                else np.asarray(diagnostics.future_video_latents, dtype=np.float32)
+            ),
+            "future_video": None if diagnostics.future_video is None else np.asarray(diagnostics.future_video),
+            "policy_timing": {str(key): float(value) for key, value in diagnostics.policy_timing.items()},
+        }
+
+    def get_diagnostics(self) -> dict[str, Any] | None:
+        """Return diagnostics for the most recent single-environment action RPC."""
+        if not self._diagnostics_enabled:
+            return None
+        if None not in self._latest_diagnostics_by_env:
+            raise RuntimeError("get_diagnostics() called before get_action() produced diagnostics")
+        return self._latest_diagnostics_by_env[None]
+
+    def get_diagnostics_batch(self, env_idx_list) -> list[dict[str, Any]] | None:
+        """Return one diagnostic payload per environment in the action RPC's exact order."""
+        if not self._diagnostics_enabled:
+            return None
+        coerced_env_idx_list = [int(env_idx) for env_idx in env_idx_list]
+        missing = [env_idx for env_idx in coerced_env_idx_list if env_idx not in self._latest_diagnostics_by_env]
+        if missing:
+            raise RuntimeError(
+                f"get_diagnostics_batch() has no diagnostics for env indices {missing}; "
+                "call get_action_batch() first with the same ordered environment list"
+            )
+        return [self._latest_diagnostics_by_env[env_idx] for env_idx in coerced_env_idx_list]
+
+    def get_diagnostic_settings(self) -> dict[str, Any]:
+        """Expose bounded logging controls to the simulator process through the existing RPC."""
+        return {
+            "enabled": self._diagnostics_enabled,
+            "flow_config_name": str(self.model_cfg["flow_train_config"]),
+            "flow_checkpoint": str(self.model_cfg["flow_checkpoint_dir"]),
+            "value_config_name": self.model_cfg.get("value_train_config"),
+            "value_checkpoint": self.model_cfg.get("value_checkpoint_dir"),
+            "category_id": str(self.model_cfg.get("diagnostics_category_id", "native")),
+            "discount": float(self.model_cfg.get("diagnostics_discount", 0.998)),
+            "future_frame_step_interval": int(
+                self.model_cfg.get("diagnostics_future_frame_step_interval", 5)
+            ),
+            "video_fps": int(self.model_cfg.get("diagnostics_video_fps", 5)),
+            "wandb_enabled": bool(self.model_cfg.get("diagnostics_wandb_enabled", False)),
+            "wandb_project": str(self.model_cfg.get("diagnostics_wandb_project", "robodojo-rollout-eval")),
+            "wandb_run_name": self.model_cfg.get("diagnostics_wandb_run_name"),
+        }
 
     def update_obs_batch(self, obs_list: list[dict[str, Any]]) -> None:
         """Store one observation per environment for the next `get_action_batch` call.
@@ -425,6 +514,7 @@ class Model(ModelTemplate):
         self._batch_codecs = None
         self._batch_observations = None
         self._batch_env_idx_list = None
+        self._latest_diagnostics_by_env = {}
         self._episode_index += 1
         self._episode_call_index = 0
 

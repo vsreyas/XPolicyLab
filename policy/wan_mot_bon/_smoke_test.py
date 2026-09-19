@@ -58,13 +58,13 @@ import json
 import math
 import pathlib
 import tempfile
+import types
 
 import numpy as np
+from openpi.policies import best_of_n_mot_policy as _bon, robodojo_eval_codec as _robodojo_eval_codec
 import yaml
-from openpi.policies import best_of_n_mot_policy as _bon
-from openpi.policies import robodojo_eval_codec as _robodojo_eval_codec
-from XPolicyLab.policy.wan_mot_bon import deploy as _wan_mot_bon_deploy
-from XPolicyLab.policy.wan_mot_bon import model as _wan_mot_bon_model
+
+from XPolicyLab.policy.wan_mot_bon import deploy as _wan_mot_bon_deploy, model as _wan_mot_bon_model
 
 _DEPLOY_YML_PATH = pathlib.Path(__file__).resolve().parent / "deploy.yml"
 
@@ -130,6 +130,30 @@ class _StubPolicy:
             "selected_index": num_candidates - 1,
             "policy_timing": {"infer_ms": 0.0},
         }
+
+    def infer_with_diagnostics(self, obs, *, decode_future=True):
+        for key in ("observation_video", "state", "prompt"):
+            assert key in obs, f"stub policy did not receive expected key {key!r}; got {sorted(obs)}"
+        self.infer_calls.append(obs)
+        num_candidates = 3
+        model_candidates = np.stack(
+            [
+                np.full((self._action_horizon, self._action_dim), candidate_index, dtype=np.float32)
+                for candidate_index in range(num_candidates)
+            ]
+        )
+        physical_candidates = model_candidates + 100.0
+        selected_index = num_candidates - 1
+        return types.SimpleNamespace(
+            selected_actions=physical_candidates[selected_index],
+            candidate_actions=physical_candidates,
+            model_candidate_actions=model_candidates,
+            selected_index=selected_index,
+            q_values=np.arange(num_candidates, dtype=np.float32),
+            future_video_latents=(np.ones((2, 2, 2, 2), dtype=np.float32) if decode_future else None),
+            future_video=(np.ones((2, 4, 5, 3), dtype=np.uint8) if decode_future else None),
+            policy_timing={"infer_ms": 3.0, "video_generation_ms": 2.0, "action_generation_ms": 1.0},
+        )
 
     def reset(self):
         self.reset_calls += 1
@@ -245,6 +269,37 @@ def check_value_pair_both_set_ok(install_stub=_install_stub):
     print("[PASS] Model.__init__ forwards both value keys downstream when both are set")
 
 
+def check_diagnostic_rpc_retains_candidates_q_values_and_future(install_stub=_install_stub):
+    cfg = _load_shipped_cfg(
+        flow_checkpoint_dir="/nonexistent/flow-ckpt",
+        value_train_config="wan_robodojo_mot_value",
+        value_checkpoint_dir="/nonexistent/value-ckpt",
+        bon_num_samples=3,
+        diagnostics_enabled=True,
+        diagnostics_decode_future=True,
+        action_num_steps=7,
+    )
+    stub_policy = _StubPolicy(action_horizon=4, action_dim=16, with_q_values=True)
+    calls = install_stub(stub_policy)
+    model = _wan_mot_bon_model.Model(cfg)
+    model.update_obs(_synthetic_xpl_obs())
+    actions = model.get_action()
+    diagnostics = model.get_diagnostics()
+
+    assert len(actions) == 4
+    assert diagnostics["model_candidate_actions"].shape == (3, 4, 16)
+    assert diagnostics["candidate_actions"].shape == (3, 4, 16)
+    assert diagnostics["q_values"].tolist() == [0.0, 1.0, 2.0]
+    assert diagnostics["selected_index"] == 2
+    assert diagnostics["future_video"].shape == (2, 4, 5, 3)
+    assert diagnostics["future_video_latents"].dtype == np.float32
+    assert calls[0][1]["sample_kwargs"] == {"num_inference_steps_override": 7}
+    settings = model.get_diagnostic_settings()
+    assert settings["enabled"] is True
+    assert settings["flow_config_name"] == cfg["flow_train_config"]
+    print("[PASS] diagnostic RPC retains candidates, q-values, selected action, future media, and settings")
+
+
 def check_bad_q_log_path_raises_at_init(install_stub=_install_stub):
     """A bon_q_log_path whose parent directory does not exist must fail at Model.__init__, not at
     the first best-of-N inference call of an eval round: the harness's generic adapter-exception
@@ -340,7 +395,10 @@ def check_obs_to_action_data_path(install_stub=_install_stub):
 
     print("[PASS] deploy.yml's text_embeddings_dirs is forwarded unchanged to from_checkpoints")
     print("[PASS] update_obs -> get_action produces the expected per-arm action-dict keys/shapes")
-    print(f"[PASS] Model.reset() clears stored obs and forwards to the underlying policy ({stub_policy.reset_calls} call)")
+    print(
+        f"[PASS] Model.reset() clears stored obs and forwards to the underlying policy "
+        f"({stub_policy.reset_calls} call)"
+    )
 
 
 # =============================================================================
@@ -853,6 +911,7 @@ def main():
     try:
         check_bc_only_startup_does_not_raise()
         check_value_pair_both_set_ok()
+        check_diagnostic_rpc_retains_candidates_q_values_and_future()
         check_bad_q_log_path_raises_at_init()
         check_obs_to_action_data_path()
 

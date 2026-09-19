@@ -40,6 +40,36 @@ Argument 9 (`policy_env_placeholder`) is accepted only to keep the standard 10-p
 
 `EVAL_ENV_TYPE=debug` runs the offline wiring check (no simulator); leave it unset or set `EVAL_ENV_TYPE=sim` for RoboDojo simulation. For split-machine deployment via `setup_eval_policy_server.sh` / `setup_eval_env_client.sh`, follow the [Deployment Flow](../../README.md#-deployment-flow).
 
+### Live value/future diagnostics
+
+`deploy_diagnostics.yml` is a ready-to-run smoke profile for the completed IDM checkpoint at step
+199999 and dataset-t0 value checkpoint at step 155000. Select it with
+`WAN_MOT_BON_DEPLOY_CONFIG=deploy_diagnostics.yml`. The native deploy loop records the candidate
+actions, q-values, selection, predicted future, exact post-action simulator frames/rewards, and
+terminal state under the timestamped RoboDojo result directory:
+
+```text
+eval_result/RoboDojo/.../<timestamp>/
+├── _result.json
+└── diagnostics/
+    ├── aggregate_results.json
+    └── robodojo_rollout/<category>/<task>/<rollout-id>/
+        ├── summary.json, q_return_trace.json, action_trace.json
+        ├── replan_*_raw.npz
+        ├── environment_rollout.mp4
+        └── future_comparisons.mp4
+```
+
+The ordinary `deploy.yml` keeps diagnostics disabled. Enabling diagnostics does not change the
+action payload; it retrieves the diagnostic payload with separate WebSocket RPCs after inference.
+
+`deploy_diagnostics_xemb.yml` evaluates the committed cross-embodiment-warm-started pair (flow-BC
+step 27000 and observation-only value step 30000). This lineage has no dataset-t0/IDM arm because
+its source future spacing does not align exactly with RoboDojo's 25 fps grid. Diagnostic runs still
+sample and decode its frozen video backbone on an independent RNG stream; those latents are logged
+but never enter the action or value expert's KV cache, so enabling diagnostics cannot condition or
+otherwise change policy selection.
+
 ## Configuration (`deploy.yml`)
 
 Beyond the standard key set (see [CONTRIBUTING.md](../../CONTRIBUTING.md)), this adapter adds:

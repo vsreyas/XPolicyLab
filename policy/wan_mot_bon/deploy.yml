@@ -46,6 +46,11 @@ value_checkpoint_dir: null
 idm_video_num_steps: null
 idm_video_cfg_scale: null
 
+# Action-flow ODE knobs are independent from the future-video diffusion knobs above. null uses
+# the registered model defaults; positive overrides are useful for short plumbing smokes.
+action_num_steps: null
+action_cfg_scale: null
+
 # Best-of-N sampling. num_samples=1 with both value keys unset (the default) is BC-only mode:
 # BestOfNMotPolicy skips scoring/selection and returns the sole flow-BC candidate. Raising
 # bon_num_samples above 1 requires also setting value_train_config + value_checkpoint_dir.
@@ -76,3 +81,17 @@ text_embeddings_dirs:
 # server replans only once per chunk. A shorter execute_horizon replans more often at the cost of
 # more inference calls; this default is a starting point, not a tuned value.
 execute_horizon: null
+
+# Native closed-loop diagnostics. When enabled, policy diagnostics cross the existing WebSocket
+# separately from the action response and are joined in deploy.py with the live observations and
+# rewards produced while the selected chunk remains in control. Local artifacts are always written
+# below the RoboDojo run's save_dir/diagnostics directory; W&B is opt-in.
+diagnostics_enabled: false
+diagnostics_decode_future: true
+diagnostics_category_id: native
+diagnostics_discount: 0.998
+diagnostics_future_frame_step_interval: 5
+diagnostics_video_fps: 5
+diagnostics_wandb_enabled: false
+diagnostics_wandb_project: robodojo-rollout-eval
+diagnostics_wandb_run_name: null

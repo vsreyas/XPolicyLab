@@ -1,0 +1,44 @@
+# Cross-embodiment-warm-started RoboDojo BC/value pair with native rollout diagnostics.
+policy_name: wan_mot_bon
+protocol: ws
+host: localhost
+port: null
+bench_name: null
+task_name: null
+ckpt_name: null
+env_cfg_type: null
+seed: null
+action_type: null
+gpu_id: null
+eval_batch: true
+request_timeout_s: 600.0
+
+flow_train_config: wan_robodojo_mot_flow_bc_xemb_local
+flow_checkpoint_dir: /home/sreyasv/data/RoboDojo/checkpoints/wan_robodojo_mot_flow_bc_xemb_v6e/flow_bc_xemb_v6e_0/42/27000
+value_train_config: wan_robodojo_mot_value_xemb_local
+value_checkpoint_dir: /home/sreyasv/data/RoboDojo/checkpoints/wan_robodojo_mot_value_xemb_v4/robodojo_xemb_value/42/30000
+
+# Diagnostic denoising runs on an independent RNG stream and is never passed to either expert.
+idm_video_num_steps: 10
+idm_video_cfg_scale: null
+action_num_steps: 10
+action_cfg_scale: null
+
+bon_num_samples: 2
+bon_selection: argmax
+bon_softmax_temperature: 1.0
+bon_q_log_path: null
+text_embeddings_dirs:
+  - /home/sreyasv/data/RoboDojo/wan22_text_embeddings_seq64
+  - /home/sreyasv/data/RoboDojo/wan22_text_embeddings_seq64_eval_tasks
+execute_horizon: null
+
+diagnostics_enabled: true
+diagnostics_decode_future: true
+diagnostics_category_id: native
+diagnostics_discount: 0.998
+diagnostics_future_frame_step_interval: 5
+diagnostics_video_fps: 5
+diagnostics_wandb_enabled: false
+diagnostics_wandb_project: robodojo-rollout-eval
+diagnostics_wandb_run_name: null

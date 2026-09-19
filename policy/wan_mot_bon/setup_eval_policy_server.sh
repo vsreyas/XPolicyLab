@@ -27,13 +27,22 @@ BENCH_ROOT="$(cd "${XPL_ROOT}/.." && pwd)"
 VENDOR_DIR="${SCRIPT_DIR}/_vendor"
 
 policy_name="$(basename "${SCRIPT_DIR}")"
-yaml_file="${XPL_ROOT}/policy/${policy_name}/deploy.yml"
+deploy_config_name="${WAN_MOT_BON_DEPLOY_CONFIG:-deploy.yml}"
+if [[ "${deploy_config_name}" == */* || "${deploy_config_name}" != *.yml ]]; then
+    echo "[SERVER][ERROR] WAN_MOT_BON_DEPLOY_CONFIG must name a .yml file in ${SCRIPT_DIR}; got ${deploy_config_name}" >&2
+    exit 1
+fi
+yaml_file="${SCRIPT_DIR}/${deploy_config_name}"
+if [[ ! -f "${yaml_file}" ]]; then
+    echo "[SERVER][ERROR] deploy config does not exist: ${yaml_file}" >&2
+    exit 1
+fi
 
 # Unlike every other adapter in this repo, wan_mot_bon's server process is NOT a policy conda env:
 # it always execs batch_value_learning's own uv-managed venv python in-process (user-approved
 # design -- the policy code lives there, not in a RoboDojo-side env). arg 8 is still accepted so
 # eval.sh's 10-positional-arg contract stays byte-compatible with every other adapter; it is unused.
-echo "[SERVER] policy=${policy_name}, task=${task_name}, policy_server_port=${policy_server_port}"
+echo "[SERVER] policy=${policy_name}, task=${task_name}, policy_server_port=${policy_server_port}, config=${yaml_file}"
 echo "[SERVER] policy_conda_env argument (${policy_conda_env}) is ignored: this adapter always uses the batch_value_learning venv."
 
 BVL_ROOT="/home/sreyasv/Projects/batch_value_learning"

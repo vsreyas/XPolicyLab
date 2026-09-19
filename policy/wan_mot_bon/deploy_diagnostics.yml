@@ -1,0 +1,48 @@
+# Completed RoboDojo IDM/value pair with native live-rollout diagnostics enabled.
+policy_name: wan_mot_bon
+protocol: ws
+host: localhost
+port: null
+bench_name: null
+task_name: null
+ckpt_name: null
+env_cfg_type: null
+seed: null
+action_type: null
+gpu_id: null
+eval_batch: true
+# The first JAX compile for the two-model IDM path can exceed the protocol's 120-second default.
+request_timeout_s: 600.0
+
+# Off-GCE config twins preserve the `_rdvid` model geometry without probing GCE metadata. The
+# local checkpoint mirrors were materialized from GCS and include the training shard level (`42`).
+flow_train_config: wan_robodojo_mot_flow_idm_rdvid_local
+flow_checkpoint_dir: /home/sreyasv/data/RoboDojo/checkpoints/wan_robodojo_mot_flow_idm_rdvid_usc2/rdvid_flow_idm_v2/42/199999
+value_train_config: wan_robodojo_mot_value_dataset_t0_rdvid_local
+value_checkpoint_dir: /home/sreyasv/data/RoboDojo/checkpoints/wan_robodojo_mot_value_dataset_t0_rdvid_usc2/rdvid_value_dt0_v2/42/155000
+
+# Ten ODE/diffusion steps make this a plumbing smoke rather than a quality benchmark. Set these to
+# null for the registered inference defaults when collecting reportable policy-quality numbers.
+idm_video_num_steps: 10
+idm_video_cfg_scale: null
+action_num_steps: 10
+action_cfg_scale: null
+
+bon_num_samples: 2
+bon_selection: argmax
+bon_softmax_temperature: 1.0
+bon_q_log_path: null
+text_embeddings_dirs:
+  - /home/sreyasv/data/RoboDojo/wan22_text_embeddings_seq64
+  - /home/sreyasv/data/RoboDojo/wan22_text_embeddings_seq64_eval_tasks
+execute_horizon: null
+
+diagnostics_enabled: true
+diagnostics_decode_future: true
+diagnostics_category_id: native
+diagnostics_discount: 0.998
+diagnostics_future_frame_step_interval: 5
+diagnostics_video_fps: 5
+diagnostics_wandb_enabled: false
+diagnostics_wandb_project: robodojo-rollout-eval
+diagnostics_wandb_run_name: null
