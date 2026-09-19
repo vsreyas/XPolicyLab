@@ -45,7 +45,7 @@ fi
 echo "[SERVER] policy=${policy_name}, task=${task_name}, policy_server_port=${policy_server_port}, config=${yaml_file}"
 echo "[SERVER] policy_conda_env argument (${policy_conda_env}) is ignored: this adapter always uses the batch_value_learning venv."
 
-BVL_ROOT="/home/sreyasv/Projects/batch_value_learning"
+BVL_ROOT="${BVL_ROOT:-/home/sreyasv/Projects/batch_value_learning}"
 PYTHON_BIN="${BVL_ROOT}/.venv/bin/python"
 if [[ ! -x "${PYTHON_BIN}" ]]; then
     echo "[SERVER][ERROR] batch_value_learning venv python not found/executable: ${PYTHON_BIN}" >&2

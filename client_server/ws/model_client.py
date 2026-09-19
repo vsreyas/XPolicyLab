@@ -8,6 +8,7 @@ from collections.abc import Coroutine
 from typing import Any
 
 from client_server.ws.protocol.client import PolicyEvalClient, PolicyEvalClientConfig
+from XPolicyLab.utils.process_data import encode_obs_images
 
 
 class WsModelClient:
@@ -44,12 +45,20 @@ class WsModelClient:
         connect_retry_delay_s: float | None = None,
         max_connect_seconds: float | None = None,
         close_timeout_s: float | None = None,
+        obs_image_encoding: str = "none",
+        obs_jpeg_quality: int | None = None,
         client: Any | None = None,
     ):
         self.action_case_id = action_case_id
         self.trial_id = trial_id
         self.repeat_index = repeat_index
         self._step = 0
+        if obs_image_encoding not in ("none", "jpeg"):
+            raise ValueError(f"obs_image_encoding must be one of ('none', 'jpeg'), got {obs_image_encoding!r}")
+        if obs_image_encoding == "jpeg" and obs_jpeg_quality is None:
+            raise ValueError("obs_jpeg_quality is required when obs_image_encoding='jpeg'")
+        self._obs_image_encoding = obs_image_encoding
+        self._obs_jpeg_quality = obs_jpeg_quality
         # None means "keep the PolicyEvalClientConfig default", so the defaults
         # stay defined in exactly one place.
         tuning = {
@@ -132,6 +141,17 @@ class WsModelClient:
                 f"unsupported keyword argument(s): {unexpected}. "
                 f"For get_action_batch, pass env indices as obs=env_idx_list."
             )
+
+        if self._obs_image_encoding == "jpeg" and obs is not None:
+            # Single choke point for every obs-carrying call this client makes
+            # (update_obs, update_obs_batch, and any custom RPC a policy
+            # exposes that ships frames, e.g. Mem_0's begin_episode/step) --
+            # mirrors the server's unconditional decode_obs_images
+            # (model_server.py's _handle_call/_handle_infer). Payloads that
+            # are not observations (env_idx_list, prepare_case/trial_end
+            # dicts without a "vision" field) pass through unchanged, since
+            # encode_obs_images is a no-op on anything not shaped like one.
+            obs = encode_obs_images(obs, self._obs_jpeg_quality)
 
         if func_name == "prepare_case":
             if self.action_case_id is None:

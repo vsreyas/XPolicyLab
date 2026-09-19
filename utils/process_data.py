@@ -412,6 +412,10 @@ def decode_obs_images(obs):
 
     Raises:
         ValueError: if a color field fails to decode, naming the camera.
+
+    See also `encode_obs_images` below -- the client-side twin that produces
+    exactly the 1-D uint8 buffers this function's `decode_image_bit` branch
+    expects to receive.
     """
     if isinstance(obs, (list, tuple)):
         for single_obs in obs:
@@ -437,6 +441,113 @@ def decode_obs_images(obs):
             vision[camera_name] = _decode_obs_image(camera, camera_name, "color")
 
     return obs
+
+
+def _encode_single_image_bit(image, quality):
+    """Encode one (H, W, 3) uint8 RGB array into a 1-D uint8 JPEG buffer.
+
+    Twin of `_decode_single_image_bit`: the array this returns is exactly
+    what `decode_image_bit`'s ndim==1 branch expects (see its dispatch-order
+    docstring), so an `encode_obs_images` client and a `decode_obs_images`
+    server stay in sync without either side hardcoding the other's wire
+    format.
+
+    Feed this RGB, never BGR: like `images_encoding`, cv2.imencode writes
+    channels in the order it is given, and `decode_image_bit`'s contract is
+    that the array coming back out the other end is RGB.
+    """
+    success, encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    if not success:
+        raise ValueError(f"cv2.imencode failed to encode an image of shape {image.shape}")
+    return encoded.reshape(-1)
+
+
+def _encode_obs_image(value, camera_name, image_key, quality):
+    if value is None:
+        return value
+
+    # decode_image_bit's IMREAD_COLOR round trip always comes back 3-channel
+    # (see its docstring), so anything else here is not a raw camera frame --
+    # e.g. an already-encoded buffer, or a caller that enabled
+    # obs_image_encoding without unencoded frames from the sim. Raise instead
+    # of silently re-encoding or dropping the field.
+    if not (isinstance(value, np.ndarray) and value.dtype == np.uint8 and value.ndim == 3 and value.shape[2] == 3):
+        shape = getattr(value, "shape", None)
+        dtype = getattr(value, "dtype", None)
+        raise ValueError(
+            f"obs['vision']['{camera_name}']['{image_key}'] is not a raw (H, W, 3) uint8 RGB "
+            f"image (got {type(value).__name__}, shape={shape}, dtype={dtype}); "
+            "obs_image_encoding='jpeg' requires unencoded frames from the sim."
+        )
+    return _encode_single_image_bit(value, quality)
+
+
+def encode_obs_images(obs, quality):
+    """
+    JPEG-encode the raw color streams of a runtime observation.
+
+    Twin of `decode_obs_images`, run on the client side of the split-eval
+    websocket protocol (`client_server/ws/model_client.py`'s
+    `WsModelClient`) when a deploy.yml opts into `obs_image_encoding:
+    jpeg`. It visits the same `OBS_IMAGE_KEYS` fields under `obs["vision"]`
+    and produces exactly what `decode_obs_images` / `decode_image_bit`'s
+    ndim==1 branch expects to receive, so the two stay in sync without
+    either side hardcoding the other's wire format.
+
+    Unlike `decode_obs_images`, this does NOT mutate its input in place:
+    `obs`/`vision`/each encoded camera are shallow-copied before the encoded
+    field is written in. Callers such as wan_mot_bon/deploy.py keep using the
+    raw observation (e.g. for diagnostics) after handing this function's
+    return value to the wire, so mutating the original would corrupt it.
+
+    Args:
+        obs: One observation dict, or a list/tuple of them for batched eval.
+             Anything else is returned unchanged.
+        quality: JPEG quality passed to cv2.imencode, in [0, 100].
+
+    Returns:
+        A new object with raw color fields replaced by 1-D uint8 JPEG
+        buffers; fields outside `OBS_IMAGE_KEYS` are shared with the input,
+        not copied.
+
+    Raises:
+        ValueError: if quality is out of range, or a color field is not a
+        raw (H, W, 3) uint8 array.
+    """
+    if not (isinstance(quality, int) and not isinstance(quality, bool) and 0 <= quality <= 100):
+        raise ValueError(f"obs_jpeg_quality must be an int in [0, 100], got {quality!r}")
+
+    if isinstance(obs, (list, tuple)):
+        return [encode_obs_images(single_obs, quality) for single_obs in obs]
+
+    if not isinstance(obs, dict):
+        return obs
+
+    vision = obs.get("vision")
+    if not isinstance(vision, dict):
+        return obs
+
+    obs = dict(obs)
+    vision = dict(vision)
+    obs["vision"] = vision
+    for camera_name, camera in vision.items():
+        if isinstance(camera, dict):
+            encoded_fields = {
+                image_key: _encode_obs_image(camera[image_key], camera_name, image_key, quality)
+                for image_key in OBS_IMAGE_KEYS
+                if image_key in camera
+            }
+            if encoded_fields:
+                camera = dict(camera)
+                camera.update(encoded_fields)
+                vision[camera_name] = camera
+        elif isinstance(camera, np.ndarray) and camera.dtype == np.uint8 and camera.ndim == 3 and camera.shape[2] == 3:
+            # Layout where vision/<camera> is the image itself (mirrors
+            # decode_obs_images's `_DECODABLE_TYPES` passthrough branch).
+            vision[camera_name] = _encode_single_image_bit(camera, quality)
+
+    return obs
+
 
 def images_encoding(imgs):
     """

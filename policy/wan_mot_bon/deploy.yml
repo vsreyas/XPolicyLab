@@ -16,6 +16,15 @@ gpu_id: null
 # sim.scene.clutter_env_limit (utils/pipeline_utils.py's resolve_random_task_num_envs, default 5).
 eval_batch: true
 
+# Wire encoding of observation color frames from the eval client to this policy server.
+# Multi-MB raw frames (448x544 composites, one per camera per env) dominate per-step latency over
+# an SSH tunnel far more than the CPU cost of encoding/decoding them; "jpeg" is lossy, and these
+# checkpoints were trained on raw frames, so it is opt-in (default "none" = today's byte-identical
+# wire behavior). Only enable after an action-delta check against the raw-frame baseline. Valid
+# values: none | jpeg. obs_jpeg_quality is read only when obs_image_encoding is "jpeg".
+obs_image_encoding: none
+obs_jpeg_quality: 90
+
 # --- wan_mot_bon-specific keys (batch_value_learning MoT best-of-N policy) ---
 
 # Registered openpi training-config names (src/openpi/training/config.py). The flow-BC config is

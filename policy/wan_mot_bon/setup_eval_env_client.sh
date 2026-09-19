@@ -17,7 +17,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 XPL_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 BENCH_ROOT="$(cd "${XPL_ROOT}/.." && pwd)"
 UTILS_DIR="${XPL_ROOT}/utils"
-BVL_ROOT="/home/sreyasv/Projects/batch_value_learning"
+BVL_ROOT="${BVL_ROOT:-/home/sreyasv/Projects/batch_value_learning}"
 
 policy_name="$(basename "${SCRIPT_DIR}")"
 deploy_config_name="${WAN_MOT_BON_DEPLOY_CONFIG:-deploy.yml}"
@@ -38,8 +38,17 @@ echo "[CLIENT] policy=${policy_name}, task=${task_name}, server=${policy_server_
 # an ambient VIRTUAL_ENV pointing at batch_value_learning's venv (see setup_eval_policy_server.sh's
 # docstring); left set, it would leak into that conda activation. Unset it here, at the one point
 # in the chain this adapter owns, rather than relying on the caller's shell to have cleared it.
+#
+# ROBODOJO_DEPLOY_CONFIG_NAME is the generic channel RoboDojo's src/eval_client/main.py reads to
+# pick an alternate deploy.yml profile (e.g. deploy_diagnostics.yml); WAN_MOT_BON_DEPLOY_CONFIG
+# above is this adapter's own selector and must not leak into RoboDojo's generic code, so translate
+# it here, at the one point this adapter owns, rather than teaching main.py the adapter-specific
+# name. Plain env inheritance carries it through setup_env_client.sh -> run_*_env_client.sh ->
+# scripts/eval_policy.sh -> main.py (the same mechanism ROBODOJO_RUN_ID/ROBODOJO_NUM_ENVS already
+# rely on), and main.py's own os.execv self-restart preserves it too.
 env -u VIRTUAL_ENV -u VIRTUAL_ENV_PROMPT \
     PYTHONPATH="${BVL_ROOT}/src:${BENCH_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" \
+    ROBODOJO_DEPLOY_CONFIG_NAME="${deploy_config_name}" \
     bash "${UTILS_DIR}/setup_env_client.sh" \
     "${UTILS_DIR}" \
     "${yaml_file}" \
