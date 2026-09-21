@@ -269,6 +269,38 @@ def check_value_pair_both_set_ok(install_stub=_install_stub):
     print("[PASS] Model.__init__ forwards both value keys downstream when both are set")
 
 
+def check_codec_action_space_validation_and_threading(install_stub=_install_stub):
+    """codec_action_space must be one of RoboDojoEvalCodecConfig's own legal action_space values,
+    and a valid value must reach every RoboDojoEvalCodec this adapter constructs -- both the
+    single-env self._codec and the per-env codecs update_obs_batch builds -- not just get recorded
+    on the Model instance and forgotten."""
+    bad_cfg = _load_shipped_cfg(flow_checkpoint_dir="/nonexistent/flow-ckpt", codec_action_space="bogus")
+    try:
+        _wan_mot_bon_model.Model(bad_cfg)
+    except ValueError as exc:
+        assert "codec_action_space" in str(exc), f"error message did not name codec_action_space: {exc}"
+        assert "bogus" in str(exc), f"error message did not include the offending value: {exc}"
+    else:
+        raise AssertionError("Model.__init__ did not raise with an unrecognized codec_action_space")
+
+    stub_policy = _StubPolicy(action_horizon=40, action_dim=20)
+    install_stub(stub_policy)
+    cfg = _load_shipped_cfg(flow_checkpoint_dir="/nonexistent/flow-ckpt", codec_action_space="unified_20d")
+    model = _wan_mot_bon_model.Model(cfg)
+    assert model._codec._config.action_space == "unified_20d", (  # noqa: SLF001
+        f"codec_action_space was not threaded into the single-env codec: {model._codec._config.action_space!r}"
+    )
+
+    model.update_obs_batch([_synthetic_xpl_obs(env_idx=0)])
+    batch_codec = model._batch_codecs[0]  # noqa: SLF001
+    assert batch_codec._config.action_space == "unified_20d", (  # noqa: SLF001
+        f"codec_action_space was not threaded into the batched per-env codec: {batch_codec._config.action_space!r}"
+    )
+
+    print("[PASS] Model.__init__ raises ValueError naming codec_action_space on an unrecognized value")
+    print("[PASS] codec_action_space threads into both the single-env and per-env RoboDojoEvalCodec instances")
+
+
 def check_diagnostic_rpc_retains_candidates_q_values_and_future(install_stub=_install_stub):
     cfg = _load_shipped_cfg(
         flow_checkpoint_dir="/nonexistent/flow-ckpt",
@@ -911,6 +943,7 @@ def main():
     try:
         check_bc_only_startup_does_not_raise()
         check_value_pair_both_set_ok()
+        check_codec_action_space_validation_and_threading()
         check_diagnostic_rpc_retains_candidates_q_values_and_future()
         check_bad_q_log_path_raises_at_init()
         check_obs_to_action_data_path()

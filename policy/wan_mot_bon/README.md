@@ -80,6 +80,7 @@ Beyond the standard key set (see [CONTRIBUTING.md](../../CONTRIBUTING.md)), this
 | `flow_checkpoint_dir` | `null` | Checkpoint directory for the flow expert. **Required** — `Model.__init__` raises a clear error if left unset. |
 | `value_train_config` | `null` | Registered openpi config name for the value expert. Must be set together with `value_checkpoint_dir` (both or neither) — `Model.__init__` raises if exactly one is set. |
 | `value_checkpoint_dir` | `null` | Checkpoint directory for the value expert. Leave both value keys `null` for BC-only mode (`bon_num_samples` must then be `1`). |
+| `codec_action_space` | `native_16d` | Selects `RoboDojoEvalCodecConfig.action_space`. `native_16d` matches the `_rdvid`/plain (non-mapped) config family above. `unified_20d` is for configs that set `unified_state_mapping`/`unified_action_space_mapping` (e.g. the `_mixed_action_3s` families) — the codec forward-maps state into the unified xyzw convention and inverts a 20-D unified action chunk back to the live per-arm dicts. `Model.__init__` raises on any other value. |
 | `bon_num_samples` | `1` | Number of action chunks sampled per inference call. `> 1` requires both value keys set. |
 | `bon_selection` | `argmax` | `argmax` or `softmax` over the per-candidate value estimates. |
 | `bon_softmax_temperature` | `1.0` | Temperature for `softmax` selection; unused for `argmax`. |

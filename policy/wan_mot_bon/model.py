@@ -35,6 +35,12 @@ from XPolicyLab.model_template import ModelTemplate
 # `gripper_key` default of `"gripper_state"`, which its module docstring flags as an open question.
 _GRIPPER_KEY = "ee_joint_state"
 
+# Mirrors `RoboDojoEvalCodecConfig.action_space`'s `Literal["native_16d", "unified_20d"]` (restated
+# as a bare tuple rather than imported so an unrecognized `codec_action_space` in deploy.yml fails
+# with this adapter's own error message instead of a typing-internal one from the codec's dataclass
+# construction).
+_CODEC_ACTION_SPACES = ("native_16d", "unified_20d")
+
 
 def _format_q_value_summary(
     *,
@@ -123,6 +129,14 @@ class Model(ModelTemplate):
                 f"is end-effector pose + gripper); got action_type={action_type!r}."
             )
 
+        codec_action_space = model_cfg.get("codec_action_space", "native_16d")
+        if codec_action_space not in _CODEC_ACTION_SPACES:
+            raise ValueError(
+                f"wan_mot_bon requires 'codec_action_space' to be one of {_CODEC_ACTION_SPACES}, got "
+                f"{codec_action_space!r}."
+            )
+        self._codec_action_space = codec_action_space
+
         flow_train_config = model_cfg.get("flow_train_config")
         flow_checkpoint_dir = model_cfg.get("flow_checkpoint_dir")
         if not flow_train_config or not flow_checkpoint_dir:
@@ -207,7 +221,9 @@ class Model(ModelTemplate):
         if idm_video_cfg_scale is not None:
             video_sample_kwargs["classifier_free_guidance_scale"] = float(idm_video_cfg_scale)
 
-        self._codec = _codec.RoboDojoEvalCodec(_codec.RoboDojoEvalCodecConfig(gripper_key=_GRIPPER_KEY))
+        self._codec = _codec.RoboDojoEvalCodec(
+            _codec.RoboDojoEvalCodecConfig(gripper_key=_GRIPPER_KEY, action_space=self._codec_action_space)
+        )
         self._policy = _bon.BestOfNMotPolicy.from_checkpoints(
             flow_train_config,
             flow_checkpoint_dir,
@@ -424,7 +440,9 @@ class Model(ModelTemplate):
         previous_env_idx_list = self._batch_env_idx_list
         if previous_env_idx_list is None:
             self._batch_codecs = {
-                env_idx: _codec.RoboDojoEvalCodec(_codec.RoboDojoEvalCodecConfig(gripper_key=_GRIPPER_KEY))
+                env_idx: _codec.RoboDojoEvalCodec(
+                    _codec.RoboDojoEvalCodecConfig(gripper_key=_GRIPPER_KEY, action_space=self._codec_action_space)
+                )
                 for env_idx in env_idx_list
             }
         else:

@@ -46,6 +46,14 @@ value_train_config: null
 flow_checkpoint_dir: /home/sreyasv/data/RoboDojo/checkpoints/wan_robodojo_mot_flow_bc_rdvid_usc1/rdvid_flow_bc_v2/42/36000
 value_checkpoint_dir: null
 
+# Selects RoboDojoEvalCodecConfig.action_space. "native_16d" (default) is this adapter's original
+# behavior: state/actions are the raw per-arm quat16 layout, matching the `_rdvid`/plain (non-mapped)
+# config family above. "unified_20d" is for configs that set unified_state_mapping/
+# unified_action_space_mapping (e.g. the `_mixed_action_3s` families) — the codec forward-maps state
+# into the unified xyzw convention and inverts a 20-D unified action chunk back to the live per-arm
+# dicts. Model.__init__ raises on any other value.
+codec_action_space: native_16d
+
 # Video-generation stage knobs, consumed only when flow_train_config or value_train_config declares
 # expert_video_conditioning="dataset_t0" (the IDM configs above) -- forwarded to
 # BestOfNMotPolicy.from_checkpoints(video_sample_kwargs=...), independent of any action-stage
