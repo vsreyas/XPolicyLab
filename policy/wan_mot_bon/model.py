@@ -25,6 +25,7 @@ import uuid
 
 import numpy as np
 from openpi.policies import best_of_n_mot_policy as _bon, robodojo_eval_codec as _codec
+from openpi.training import config as _training_config
 
 from XPolicyLab.model_template import ModelTemplate
 
@@ -221,8 +222,27 @@ class Model(ModelTemplate):
         if idm_video_cfg_scale is not None:
             video_sample_kwargs["classifier_free_guidance_scale"] = float(idm_video_cfg_scale)
 
+        # RoboDojoEvalCodecConfig's composite_height/composite_width class defaults (384x256) only
+        # match the BASE RoboDojo MoT image-view geometry -- several registered config families
+        # (notably every "..._mixed_action_3s" one, which this deploy.yml's flow_train_config may
+        # name) override observation_video's composite size per-config (e.g. 448x544). Deriving it
+        # here from the actually-registered flow TrainConfig, rather than trusting the codec's
+        # class defaults, is what keeps observation_video's composite resolution matching what the
+        # joint VAE encode inside best_of_n_mot_policy/joint_wan_model actually expects -- getting
+        # this wrong doesn't raise here; it raises much later, as a shape-mismatch concatenate deep
+        # inside openpi.video_prediction.joint_wan_model, the first time video generation runs.
+        flow_config = _training_config.get_config(flow_train_config)
+        composite_height, composite_width = _codec.resolve_observation_video_composite_size(flow_config)
+        self._composite_height = composite_height
+        self._composite_width = composite_width
+
         self._codec = _codec.RoboDojoEvalCodec(
-            _codec.RoboDojoEvalCodecConfig(gripper_key=_GRIPPER_KEY, action_space=self._codec_action_space)
+            _codec.RoboDojoEvalCodecConfig(
+                gripper_key=_GRIPPER_KEY,
+                action_space=self._codec_action_space,
+                composite_height=composite_height,
+                composite_width=composite_width,
+            )
         )
         self._policy = _bon.BestOfNMotPolicy.from_checkpoints(
             flow_train_config,
@@ -440,8 +460,15 @@ class Model(ModelTemplate):
         previous_env_idx_list = self._batch_env_idx_list
         if previous_env_idx_list is None:
             self._batch_codecs = {
+                # Same composite_height/composite_width derived once from flow_train_config in
+                # __init__ (see the comment there) -- constructed identically to self._codec.
                 env_idx: _codec.RoboDojoEvalCodec(
-                    _codec.RoboDojoEvalCodecConfig(gripper_key=_GRIPPER_KEY, action_space=self._codec_action_space)
+                    _codec.RoboDojoEvalCodecConfig(
+                        gripper_key=_GRIPPER_KEY,
+                        action_space=self._codec_action_space,
+                        composite_height=self._composite_height,
+                        composite_width=self._composite_width,
+                    )
                 )
                 for env_idx in env_idx_list
             }
